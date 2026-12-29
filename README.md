@@ -62,6 +62,12 @@ MSSSIM - Y: 18.8343  U: 16.6943  V: 18.7662  Avg: 18.3859
 CIEDE2000 - 36.2820
 ```
 
+To also output the metrics for each frame, add `--per-frame`:
+
+```
+➜ av-metrics-tool lossless.y4m lossy.y4m --per-frame --export-csv metrics.csv
+```
+
 By default, the tool can only decode y4m files. Both files must match in resolution, bit depth, and color sampling.
 
 Alternate input formats can be supported by enabling FFMpeg support.
