@@ -1,12 +1,12 @@
 #![allow(clippy::upper_case_acronyms)]
 
-use av_metrics::video::decode::Decoder;
+use av_metrics::video::decode::{Decoder, VideoDetails};
 use av_metrics::video::*;
 #[cfg(feature = "ffmpeg")]
 use av_metrics_decoders::FfmpegDecoder;
 #[cfg(not(feature = "ffmpeg"))]
 use av_metrics_decoders::Y4MDecoder;
-use clap::{Arg, Command};
+use clap::{Arg, ArgAction, Command};
 use console::style;
 use indicatif::{ProgressBar, ProgressStyle};
 use serde::Serialize;
@@ -82,6 +82,12 @@ fn main() -> Result<(), String> {
                 .long("frames")
                 .num_args(0),
         )
+        .arg(
+            Arg::new("PER_FRAME")
+                .help("Also output the metrics for each frame")
+                .long("per-frame")
+                .action(ArgAction::SetTrue),
+        )
         .get_matches();
     let base = cli.get_one::<String>("BASE").unwrap();
     let inputs = cli.get_many::<String>("FILES").unwrap();
@@ -114,6 +120,8 @@ fn main() -> Result<(), String> {
 
     let metrics = cli.get_one::<String>("METRIC").map(String::as_str);
 
+    let per_frame = cli.get_flag("PER_FRAME");
+
     let mut report = Report {
         base,
         ..Default::default()
@@ -130,6 +138,7 @@ fn main() -> Result<(), String> {
                     metrics,
                     cli.contains_id("QUIET"),
                     cli.contains_id("FRAMES"),
+                    per_frame,
                 ));
             }
             (InputType::Audio, InputType::Audio) => {
@@ -180,6 +189,39 @@ pub fn get_decoder<P: AsRef<Path>>(input: P) -> Result<FfmpegDecoder, String> {
 #[derive(Debug, Clone, Serialize, Default)]
 struct MetricsResults {
     filename: String,
+    #[serde(flatten)]
+    metrics: Metrics,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    frames: Option<Vec<FrameMetrics>>,
+}
+
+impl MetricsResults {
+    /// Table rows for this file, each with its `frame` cell if per-frame output is enabled.
+    /// The `frame` cell is empty for the overall result.
+    fn rows(&self, per_frame: bool, separator: char) -> Vec<(String, &Metrics)> {
+        if !per_frame {
+            return vec![(String::new(), &self.metrics)];
+        }
+        std::iter::once((separator.to_string(), &self.metrics))
+            .chain(
+                self.frames
+                    .iter()
+                    .flatten()
+                    .map(|f| (format!("{}{separator}", f.frame), &f.metrics)),
+            )
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct FrameMetrics {
+    frame: usize,
+    #[serde(flatten)]
+    metrics: Metrics,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+struct Metrics {
     #[serde(skip_serializing_if = "Option::is_none")]
     psnr: Option<PlanarMetrics>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -194,17 +236,26 @@ struct MetricsResults {
     ciede2000: Option<f64>,
 }
 
+impl Metrics {
+    fn print_text(&self, writer: &mut OutputType) -> Result<(), String> {
+        Text::print_result(writer, "PSNR", self.psnr)?;
+        Text::print_result(writer, "APSNR", self.apsnr)?;
+        Text::print_result(writer, "PSNR HVS", self.psnr_hvs)?;
+        Text::print_result(writer, "SSIM", self.ssim)?;
+        Text::print_result(writer, "MSSSIM", self.msssim)?;
+        Text::print_result(writer, "CIEDE2000", self.ciede2000)
+    }
+}
+
 fn run_video_metrics(
     input1: &str,
     input2: &str,
     metric: Option<&str>,
     quiet: bool,
     all_frames: bool,
+    per_frame: bool,
 ) -> MetricsResults {
-    let mut results = MetricsResults {
-        filename: input2.to_owned(),
-        ..Default::default()
-    };
+    let mut results = Metrics::default();
 
     let (progress, total_frames) = if quiet || !console::user_attended() {
         (ProgressBar::hidden(), 0)
@@ -275,7 +326,87 @@ fn run_video_metrics(
         results.ciede2000 = Ciede2000::run(input1, input2, progress_fn);
     }
 
-    results
+    let frames = per_frame.then(|| {
+        progress.set_prefix("Computing per-frame metrics");
+        progress.reset();
+        run_frame_metrics(input1, input2, metric, progress_fn)
+    });
+
+    MetricsResults {
+        filename: input2.to_owned(),
+        metrics: results,
+        frames,
+    }
+}
+
+fn run_frame_metrics<F: Fn(usize)>(
+    input1: &str,
+    input2: &str,
+    metric: Option<&str>,
+    progress_callback: F,
+) -> Vec<FrameMetrics> {
+    let mut dec1 = get_decoder(input1).expect("Failed to open input file 1");
+    let mut dec2 = get_decoder(input2).expect("Failed to open input file 2");
+    let details1 = dec1.get_video_details();
+    let details2 = dec2.get_video_details();
+    if details1.width != details2.width
+        || details1.height != details2.height
+        || details1.bit_depth != details2.bit_depth
+        || details1.chroma_sampling != details2.chroma_sampling
+    {
+        return Vec::new();
+    }
+    if details1.bit_depth > 8 {
+        calculate_frame_metrics::<_, u16, _>(&mut dec1, &mut dec2, metric, progress_callback)
+    } else {
+        calculate_frame_metrics::<_, u8, _>(&mut dec1, &mut dec2, metric, progress_callback)
+    }
+}
+
+fn calculate_frame_metrics<D: Decoder, P: Pixel, F: Fn(usize)>(
+    dec1: &mut D,
+    dec2: &mut D,
+    metric: Option<&str>,
+    progress_callback: F,
+) -> Vec<FrameMetrics> {
+    let VideoDetails {
+        bit_depth,
+        chroma_sampling: cs,
+        ..
+    } = dec1.get_video_details();
+    let mut frames = Vec::new();
+
+    while let (Some(f1), Some(f2)) = (dec1.read_video_frame::<P>(), dec2.read_video_frame::<P>()) {
+        let mut results = Metrics::default();
+        if metric.is_none() || metric == Some("psnr") {
+            results.psnr = psnr::calculate_frame_psnr(&f1, &f2, bit_depth, cs).ok();
+        }
+        if metric.is_none() {
+            // APSNR is the mean of the per-frame PSNRs, so they are equal for one frame.
+            results.apsnr = results.psnr;
+        } else if metric == Some("apsnr") {
+            results.apsnr = psnr::calculate_frame_psnr(&f1, &f2, bit_depth, cs).ok();
+        }
+        if metric.is_none() || metric == Some("psnrhvs") {
+            results.psnr_hvs = psnr_hvs::calculate_frame_psnr_hvs(&f1, &f2, bit_depth, cs).ok();
+        }
+        if metric.is_none() || metric == Some("ssim") {
+            results.ssim = ssim::calculate_frame_ssim(&f1, &f2, bit_depth, cs).ok();
+        }
+        if metric.is_none() || metric == Some("msssim") {
+            results.msssim = ssim::calculate_frame_msssim(&f1, &f2, bit_depth, cs).ok();
+        }
+        if metric.is_none() || metric == Some("ciede2000") {
+            results.ciede2000 = ciede::calculate_frame_ciede(&f1, &f2, bit_depth, cs).ok();
+        }
+        frames.push(FrameMetrics {
+            frame: frames.len(),
+            metrics: results,
+        });
+        progress_callback(frames.len());
+    }
+
+    frames
 }
 
 #[inline(always)]
@@ -308,49 +439,62 @@ struct Report<'s> {
 
 impl Report<'_> {
     fn print(&self, writer: &mut OutputType) -> Result<(), String> {
+        let per_frame = self.comparisons.iter().any(|cmp| cmp.frames.is_some());
         match writer {
             OutputType::JSON(w) => {
                 writeln!(w, "{}", serde_json::to_string(&self).unwrap())
                     .map_err(|err| err.to_string())?;
             }
             OutputType::CSV(w) => {
-                writeln!(w, "filename,psnr,apsnr,psnr_hvs,ssim,msssim,ciede2000")
-                    .map_err(|err| err.to_string())?;
+                writeln!(
+                    w,
+                    "filename,{}psnr,apsnr,psnr_hvs,ssim,msssim,ciede2000",
+                    if per_frame { "frame," } else { "" }
+                )
+                .map_err(|err| err.to_string())?;
                 for cmp in self.comparisons.iter() {
-                    writeln!(
-                        w,
-                        "{},{},{},{},{},{},{}",
-                        cmp.filename,
-                        cmp.psnr.map(|v| v.avg).unwrap_or(-0.0),
-                        cmp.apsnr.map(|v| v.avg).unwrap_or(-0.0),
-                        cmp.psnr_hvs.map(|v| v.avg).unwrap_or(-0.0),
-                        cmp.ssim.map(|v| v.avg).unwrap_or(-0.0),
-                        cmp.msssim.map(|v| v.avg).unwrap_or(-0.0),
-                        cmp.ciede2000.unwrap_or(-0.0)
-                    )
-                    .map_err(|err| err.to_string())?;
+                    for (frame, metrics) in cmp.rows(per_frame, ',') {
+                        writeln!(
+                            w,
+                            "{},{}{},{},{},{},{},{}",
+                            cmp.filename,
+                            frame,
+                            metrics.psnr.map(|v| v.avg).unwrap_or(-0.0),
+                            metrics.apsnr.map(|v| v.avg).unwrap_or(-0.0),
+                            metrics.psnr_hvs.map(|v| v.avg).unwrap_or(-0.0),
+                            metrics.ssim.map(|v| v.avg).unwrap_or(-0.0),
+                            metrics.msssim.map(|v| v.avg).unwrap_or(-0.0),
+                            metrics.ciede2000.unwrap_or(-0.0)
+                        )
+                        .map_err(|err| err.to_string())?;
+                    }
                 }
             }
             OutputType::Markdown(w) => {
                 writeln!(
                     w,
-                    "|filename|psnr|apsnr|psnr_hvs|ssim|msssim|ciede2000|\n\
-                     |-|-|-|-|-|-|-|"
+                    "|filename|{}psnr|apsnr|psnr_hvs|ssim|msssim|ciede2000|\n\
+                     |-|{}-|-|-|-|-|-|",
+                    if per_frame { "frame|" } else { "" },
+                    if per_frame { "-|" } else { "" }
                 )
                 .map_err(|err| err.to_string())?;
                 for cmp in self.comparisons.iter() {
-                    writeln!(
-                        w,
-                        "|{}|{}|{}|{}|{}|{}|{}|",
-                        cmp.filename,
-                        cmp.psnr.map(|v| v.avg).unwrap_or(-0.0),
-                        cmp.apsnr.map(|v| v.avg).unwrap_or(-0.0),
-                        cmp.psnr_hvs.map(|v| v.avg).unwrap_or(-0.0),
-                        cmp.ssim.map(|v| v.avg).unwrap_or(-0.0),
-                        cmp.msssim.map(|v| v.avg).unwrap_or(-0.0),
-                        cmp.ciede2000.unwrap_or(-0.0)
-                    )
-                    .map_err(|err| err.to_string())?;
+                    for (frame, metrics) in cmp.rows(per_frame, '|') {
+                        writeln!(
+                            w,
+                            "|{}|{}{}|{}|{}|{}|{}|{}|",
+                            cmp.filename,
+                            frame,
+                            metrics.psnr.map(|v| v.avg).unwrap_or(-0.0),
+                            metrics.apsnr.map(|v| v.avg).unwrap_or(-0.0),
+                            metrics.psnr_hvs.map(|v| v.avg).unwrap_or(-0.0),
+                            metrics.ssim.map(|v| v.avg).unwrap_or(-0.0),
+                            metrics.msssim.map(|v| v.avg).unwrap_or(-0.0),
+                            metrics.ciede2000.unwrap_or(-0.0)
+                        )
+                        .map_err(|err| err.to_string())?;
+                    }
                 }
             }
             OutputType::Stdout(_) | OutputType::TEXT(_) => {
@@ -364,12 +508,12 @@ impl Report<'_> {
                         style(&cmp.filename).italic().cyan()
                     )
                     .map_err(|err| err.to_string())?;
-                    Text::print_result(writer, "PSNR", cmp.psnr)?;
-                    Text::print_result(writer, "APSNR", cmp.apsnr)?;
-                    Text::print_result(writer, "PSNR HVS", cmp.psnr_hvs)?;
-                    Text::print_result(writer, "SSIM", cmp.ssim)?;
-                    Text::print_result(writer, "MSSSIM", cmp.msssim)?;
-                    Text::print_result(writer, "CIEDE2000", cmp.ciede2000)?;
+                    cmp.metrics.print_text(writer)?;
+                    for frame in cmp.frames.iter().flatten() {
+                        writeln!(writer, "\n    Frame {}:", frame.frame)
+                            .map_err(|err| err.to_string())?;
+                        frame.metrics.print_text(writer)?;
+                    }
                 }
             }
         }
